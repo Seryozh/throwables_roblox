@@ -1,0 +1,486 @@
+-- game.ServerScriptService.Throwables_Server
+
+local DEBUG = true
+local function dprint(...)
+	if DEBUG then
+		print("[THROWABLES_SERVER]", ...)
+	end
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local Debris = game:GetService("Debris")
+
+local THROWABLES_FOLDER = Workspace:WaitForChild("Throwables")
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+local ThrowablePickupRemote = Remotes:WaitForChild("ThrowablePickup")
+local ThrowableThrowRemote  = Remotes:WaitForChild("ThrowableThrow")
+local ThrowableDropRemote   = Remotes:WaitForChild("ThrowableDrop")
+
+local MAX_PICKUP_DISTANCE_SERVER = 7.5
+
+-- Throw tuning
+local THROW_SPEED          = 70
+local UPWARD_BOOST         = 12
+local PROJECTILE_LIFETIME  = 5
+local TRAIL_LIFETIME       = 0.8
+local DROPPED_ITEM_LIFETIME = 300 -- Clean up dropped items after 5 minutes
+
+local PROJECTILE_PHYSICS = PhysicalProperties.new(
+	0.7, 0.4, 0.6, 1, 1
+)
+
+local DROP_PHYSICS = PhysicalProperties.new(
+	0.7, 0.5, 0.0, 1, 1
+)
+
+-- Track held items: player -> {Model = model, OriginalParent = folder}
+local heldByPlayer: { [Player]: {Model: Model, OriginalParent: Instance} } = {}
+
+---------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------
+
+local function getRootPartFromModel(model: Model): BasePart?
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("BasePart") then
+			return d
+		end
+	end
+	return nil
+end
+
+local function isValidThrowable(model: Instance?): Model?
+	if not model or not model:IsA("Model") then
+		dprint("isValidThrowable: not a Model:", model)
+		return nil
+	end
+	if not model:IsDescendantOf(THROWABLES_FOLDER) then
+		dprint("isValidThrowable: not in Throwables folder:", model:GetFullName())
+		return nil
+	end
+
+	local rootPart = getRootPartFromModel(model)
+	if not rootPart then
+		dprint("isValidThrowable: no BasePart in model:", model:GetFullName())
+		return nil
+	end
+
+	return model
+end
+
+local function setTrailsEnabled(model: Model, enabled: boolean)
+	local count = 0
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("Trail") then
+			d.Enabled = enabled
+			count += 1
+		end
+	end
+	dprint("setTrailsEnabled:", model.Name, "enabled:", enabled, "trailCount:", count)
+end
+
+-- FIX: Instead of hiding, mark as picked up
+local function markThrowableAsPickedUp(throwableModel: Model, pickedUp: boolean)
+	throwableModel:SetAttribute("PickedUp", pickedUp)
+	dprint("markThrowableAsPickedUp:", throwableModel.Name, "pickedUp:", pickedUp)
+end
+
+local function playSoundOnModel(model: Model, soundName: string)
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("Sound") and d.Name == soundName then
+			d:Stop()
+			d:Play()
+		end
+	end
+end
+
+-- FIX: Create a clean clone for the client viewmodel
+local function createCleanModelClone(sourceModel: Model): Model?
+	local clone = sourceModel:Clone()
+
+	-- Ensure all parts are visible and properly configured
+	for _, desc in ipairs(clone:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			desc.Anchored = false
+			desc.CanCollide = true
+			desc.Massless = false
+			desc.Transparency = 0 -- CRITICAL: Ensure visibility
+		end
+	end
+
+	-- Disable trails in the clone (client will handle)
+	setTrailsEnabled(clone, false)
+
+	return clone
+end
+
+---------------------------------------------------------------------
+-- PICKUP
+---------------------------------------------------------------------
+
+ThrowablePickupRemote.OnServerEvent:Connect(function(player: Player, model: Instance)
+	dprint("PICKUP event from", player.Name, "with model:", model, model and model.Name)
+
+	local char = player.Character
+	if not char then
+		dprint("PICKUP: no character")
+		return
+	end
+
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	if not hrp or not hrp:IsA("BasePart") then
+		dprint("PICKUP: no HRP")
+		return
+	end
+
+	if heldByPlayer[player] then
+		dprint("PICKUP: already holding something:", heldByPlayer[player].Model.Name)
+		return
+	end
+
+	local throwableModel = isValidThrowable(model)
+	if not throwableModel then
+		dprint("PICKUP: invalid throwable from arg:", model)
+		return
+	end
+
+	-- FIX: Check if already picked up by someone else
+	if throwableModel:GetAttribute("PickedUp") then
+		dprint("PICKUP: model already picked up by someone else")
+		return
+	end
+
+	local rootPart = getRootPartFromModel(throwableModel)
+	if not rootPart then
+		dprint("PICKUP: no root part for", throwableModel.Name)
+		return
+	end
+
+	local distance = (rootPart.Position - hrp.Position).Magnitude
+	dprint("PICKUP: distance to", throwableModel.Name, "=", distance)
+	if distance > MAX_PICKUP_DISTANCE_SERVER then
+		dprint("PICKUP: too far, ignoring")
+		return
+	end
+
+	-- FIX: Mark as picked up instead of hiding
+	markThrowableAsPickedUp(throwableModel, true)
+
+	-- Store pickup info
+	heldByPlayer[player] = {
+		Model = throwableModel,
+		OriginalParent = throwableModel.Parent
+	}
+	dprint("PICKUP: player now holding", player.Name, "->", throwableModel.Name)
+
+	-- Store the original model reference
+	heldByPlayer[player] = {
+		Model = throwableModel,
+		OriginalParent = throwableModel.Parent
+	}
+	dprint("PICKUP: player now holding", player.Name, "->", throwableModel.Name)
+
+	-- FIX: Create a CLEAN clone for the client to use as viewmodel
+	-- IMPORTANT: Must parent to workspace temporarily so client can receive reference
+	local cleanClone = createCleanModelClone(throwableModel)
+	if not cleanClone then
+		dprint("ERROR: Failed to create clean clone")
+		markThrowableAsPickedUp(throwableModel, false)
+		heldByPlayer[player] = nil
+		return
+	end
+
+	-- Parent to ReplicatedStorage temporarily so client can receive it
+	cleanClone.Parent = ReplicatedStorage
+	cleanClone.Name = "ViewModelClone_" .. player.UserId .. "_" .. tick()
+
+	dprint("PICKUP: created clean clone:", cleanClone.Name, "Type:", typeof(cleanClone))
+
+	-- Send clone reference to client (now it can travel through RemoteEvent)
+	dprint("PICKUP: firing PickedUp to client. Clone:", cleanClone, "Name:", throwableModel.Name)
+	ThrowablePickupRemote:FireClient(player, "PickedUp", cleanClone, throwableModel.Name)
+
+	-- Clean up the clone from ReplicatedStorage after a delay (client should have parented it by then)
+	task.delay(2, function()
+		if cleanClone and cleanClone.Parent == ReplicatedStorage then
+			dprint("Cleaning up orphaned clone from ReplicatedStorage:", cleanClone.Name)
+			cleanClone:Destroy()
+		end
+	end)
+end)
+
+---------------------------------------------------------------------
+-- THROW
+---------------------------------------------------------------------
+
+ThrowableThrowRemote.OnServerEvent:Connect(function(player: Player, direction: any)
+	dprint("THROW event from", player.Name)
+
+	local heldData = heldByPlayer[player]
+	if not heldData then
+		dprint("THROW: player not holding anything")
+		return
+	end
+
+	local baseModel = heldData.Model
+	if not baseModel or not baseModel.Parent then
+		dprint("THROW: held model no longer exists")
+		heldByPlayer[player] = nil
+		ThrowablePickupRemote:FireClient(player, "ClearHeld")
+		return
+	end
+
+	if typeof(direction) ~= "Vector3" then
+		dprint("THROW: bad direction value:", direction)
+		return
+	end
+
+	local char = player.Character
+	if not char then
+		dprint("THROW: no character")
+		return
+	end
+
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	if not hrp or not hrp:IsA("BasePart") then
+		dprint("THROW: no HRP")
+		return
+	end
+
+	dprint("THROW: baseModel:", baseModel.Name, baseModel:GetFullName())
+
+	-- Create projectile CLONE
+	local projModel = baseModel:Clone()
+	projModel.Name = "Thrown_" .. baseModel.Name
+	projModel.Parent = Workspace
+	dprint("THROW: projModel created:", projModel.Name, projModel:GetFullName())
+
+	-- RESTORE the original model visibility and state
+	dprint("THROW: restoring original model visibility")
+	for _, desc in ipairs(baseModel:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			desc.Transparency = 0
+			desc.CanCollide = true
+			desc.Anchored = true
+		elseif desc:IsA("ProximityPrompt") then
+			desc.Enabled = true
+		end
+	end
+
+	-- Restore position if we stored it
+	if heldData.OriginalCFrame then
+		baseModel:PivotTo(heldData.OriginalCFrame)
+	end
+
+	markThrowableAsPickedUp(baseModel, false)
+	dprint("THROW: original model restored and marked as available")
+
+	heldByPlayer[player] = nil
+
+	-- Tell client to clear (client will destroy the viewmodel clone)
+	ThrowablePickupRemote:FireClient(player, "ClearHeld")
+
+	local rootPart = getRootPartFromModel(projModel)
+	if not rootPart then
+		dprint("THROW: no root part on projModel, destroying")
+		projModel:Destroy()
+		return
+	end
+
+	for _, desc in ipairs(projModel:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			desc.Anchored = false
+			desc.CanCollide = true
+			desc.Massless = false
+			desc.Transparency = 0
+			desc.CustomPhysicalProperties = PROJECTILE_PHYSICS
+		elseif desc:IsA("ProximityPrompt") then
+			desc:Destroy() -- Remove prompts from projectiles
+		end
+	end
+
+	setTrailsEnabled(projModel, true)
+	task.delay(TRAIL_LIFETIME, function()
+		if projModel and projModel.Parent then
+			setTrailsEnabled(projModel, false)
+		end
+	end)
+
+	local dir: Vector3 = direction
+	if dir.Magnitude < 0.1 then
+		dir = hrp.CFrame.LookVector
+	end
+	dir = dir.Unit
+
+	local startPos = hrp.Position + dir * 2 + Vector3.new(0, 2, 0)
+	projModel:PivotTo(CFrame.new(startPos, startPos + dir))
+
+	local initialVel = dir * THROW_SPEED + Vector3.new(0, UPWARD_BOOST, 0)
+	rootPart.AssemblyLinearVelocity = initialVel
+
+	playSoundOnModel(projModel, "Throw")
+
+	local hitPlayed = false
+	rootPart.Touched:Connect(function(hit)
+		if hitPlayed then return end
+		if hit:IsDescendantOf(projModel) then return end
+		hitPlayed = true
+
+		dprint("THROW: projectile touched:", hit:GetFullName())
+		playSoundOnModel(projModel, "Hit")
+	end)
+
+	projModel:SetAttribute("SpawnTime", os.clock())
+	projModel:SetAttribute("IsProjectile", true)
+	dprint("THROW: SpawnTime set on", projModel.Name)
+
+	Debris:AddItem(projModel, PROJECTILE_LIFETIME)
+end)
+
+---------------------------------------------------------------------
+-- DROP
+---------------------------------------------------------------------
+
+ThrowableDropRemote.OnServerEvent:Connect(function(player: Player)
+	dprint("DROP event from", player.Name)
+
+	local heldData = heldByPlayer[player]
+	if not heldData then
+		dprint("DROP: player not holding anything")
+		return
+	end
+
+	local throwableModel = heldData.Model
+	if not throwableModel or not throwableModel.Parent then
+		dprint("DROP: held model no longer exists")
+		heldByPlayer[player] = nil
+		ThrowablePickupRemote:FireClient(player, "ClearHeld")
+		return
+	end
+
+	local char = player.Character
+	if not char then
+		dprint("DROP: no character")
+		return
+	end
+
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	if not hrp or not hrp:IsA("BasePart") then
+		dprint("DROP: no HRP")
+		return
+	end
+
+	dprint("DROP: base model to drop:", throwableModel.Name, throwableModel:GetFullName())
+
+	-- Create dropped CLONE
+	local drop = throwableModel:Clone()
+	drop.Name = "Dropped_" .. throwableModel.Name
+	drop.Parent = THROWABLES_FOLDER
+
+	setTrailsEnabled(drop, false)
+
+	-- RESTORE original model visibility and state
+	dprint("DROP: restoring original model visibility")
+	for _, desc in ipairs(throwableModel:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			desc.Transparency = 0
+			desc.CanCollide = true
+			desc.Anchored = true
+		elseif desc:IsA("ProximityPrompt") then
+			desc.Enabled = true
+		end
+	end
+
+	-- Restore position if we stored it
+	if heldData.OriginalCFrame then
+		throwableModel:PivotTo(heldData.OriginalCFrame)
+	end
+
+	markThrowableAsPickedUp(throwableModel, false)
+	dprint("DROP: original model restored and marked as available")
+
+	heldByPlayer[player] = nil
+
+	-- Tell client to clear (client will destroy viewmodel clone)
+	ThrowablePickupRemote:FireClient(player, "ClearHeld")
+
+	local rootPart = getRootPartFromModel(drop)
+	if rootPart then
+		local dropPos = hrp.Position + hrp.CFrame.LookVector * 2 + Vector3.new(0, 1, 0)
+		drop:PivotTo(CFrame.new(dropPos))
+
+		for _, desc in ipairs(drop:GetDescendants()) do
+			if desc:IsA("BasePart") then
+				desc.Anchored = false
+				desc.CanCollide = true
+				desc.Massless = false
+				desc.Transparency = 0
+				desc.CustomPhysicalProperties = DROP_PHYSICS
+			end
+		end
+
+		-- Freeze after settling
+		task.delay(0.7, function()
+			if not drop or not drop.Parent then return end
+			for _, desc in ipairs(drop:GetDescendants()) do
+				if desc:IsA("BasePart") then
+					desc.Anchored = true
+					desc.AssemblyLinearVelocity = Vector3.zero
+					desc.AssemblyAngularVelocity = Vector3.zero
+				end
+			end
+			dprint("DROP: frozen dropped model:", drop.Name)
+		end)
+
+		-- FIX: Clean up dropped items after timeout
+		drop:SetAttribute("IsDroppedItem", true)
+		Debris:AddItem(drop, DROPPED_ITEM_LIFETIME)
+	else
+		dprint("DROP: no root part on drop model:", drop.Name)
+	end
+
+	heldByPlayer[player] = nil
+	dprint("DROP: clearing heldByPlayer for", player.Name)
+	ThrowablePickupRemote:FireClient(player, "ClearHeld")
+end)
+
+---------------------------------------------------------------------
+-- Player cleanup
+---------------------------------------------------------------------
+
+Players.PlayerRemoving:Connect(function(player: Player)
+	dprint("PlayerRemoving:", player.Name)
+
+	local heldData = heldByPlayer[player]
+	if heldData then
+		-- FIX: Restore pickup availability
+		local model = heldData.Model
+		if model and model.Parent then
+			markThrowableAsPickedUp(model, false)
+			dprint("PlayerRemoving: restored pickup availability for", model.Name)
+		end
+		heldByPlayer[player] = nil
+	end
+end)
+
+-- FIX: Handle player death/respawn
+Players.PlayerAdded:Connect(function(player)
+	player.CharacterRemoving:Connect(function()
+		dprint("Character removing for", player.Name)
+		local heldData = heldByPlayer[player]
+		if heldData then
+			local model = heldData.Model
+			if model and model.Parent then
+				markThrowableAsPickedUp(model, false)
+				dprint("Character death: restored pickup availability for", model.Name)
+			end
+			heldByPlayer[player] = nil
+			ThrowablePickupRemote:FireClient(player, "ClearHeld")
+		end
+	end)
+end)
+
+dprint("Throwables_Server initialized successfully")
