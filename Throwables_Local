@@ -1,0 +1,403 @@
+-- game.StarterPlayer.StarterPlayerScripts.Throwables_Local
+-- E = pick up highlighted throwable
+-- Mouse1 = throw 
+-- Q = drop item
+-- First person. Shows held item as a clone in corner of screen.
+
+local DEBUG = true
+local function dprint(...)
+	if DEBUG then
+		print("[THROWABLES_LOCAL]", ...)
+	end
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+
+local localPlayer = Players.LocalPlayer
+local character = localPlayer.Character or localPlayer.CharacterAdded:Wait()
+local hrp = character:WaitForChild("HumanoidRootPart")
+
+-- Handle respawning
+localPlayer.CharacterAdded:Connect(function(newChar)
+	character = newChar
+	hrp = newChar:WaitForChild("HumanoidRootPart")
+	dprint("Character respawned, clearing held state")
+	-- Clear local state on respawn
+	heldModelServer = nil
+	if heldViewModel then
+		heldViewModel:Destroy()
+		heldViewModel = nil
+	end
+end)
+
+local camera = Workspace.CurrentCamera
+Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+	camera = Workspace.CurrentCamera
+	dprint("CurrentCamera changed:", camera)
+end)
+
+local THROWABLES_FOLDER = Workspace:WaitForChild("Throwables")
+local MAX_PICKUP_DISTANCE = 5
+local RAY_DISTANCE = 15
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local ThrowablePickupRemote = Remotes:WaitForChild("ThrowablePickup")
+local ThrowableThrowRemote  = Remotes:WaitForChild("ThrowableThrow")
+local ThrowableDropRemote   = Remotes:WaitForChild("ThrowableDrop")
+
+-- Highlight instance (reused)
+local highlight = Instance.new("Highlight")
+highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+highlight.FillColor = Color3.new(1, 1, 1)
+highlight.FillTransparency = 1
+highlight.OutlineColor = Color3.fromRGB(255, 255, 180)
+highlight.OutlineTransparency = 0
+highlight.Enabled = false
+highlight.Parent = Workspace
+
+local currentTargetModel: Model? = nil
+
+-- Held state
+local heldModelServer: Model? = nil   -- logical model server says we hold
+local heldViewModel: Model? = nil     -- FP clone attached to camera
+local heldModelData = nil             -- store model data (name, appearance info)
+local heldOffsetCFrame = CFrame.new(0.7, -0.6, -1.2) -- adjust for screen position
+
+-- Cooldown to prevent spam
+local lastActionTime = 0
+local ACTION_COOLDOWN = 0.1
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.FilterDescendantsInstances = { character }
+
+---------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------
+
+local function getRootPartFromModel(model: Model): BasePart?
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("BasePart") then
+			return d
+		end
+	end
+	return nil
+end
+
+local function getThrowableModelFromPart(part: BasePart?): Model?
+	if not part then return nil end
+
+	local model = part:FindFirstAncestorOfClass("Model")
+	if not model then return nil end
+
+	if model.Parent == THROWABLES_FOLDER then
+		return model
+	end
+
+	if model:IsDescendantOf(THROWABLES_FOLDER) then
+		while model.Parent and model.Parent ~= THROWABLES_FOLDER do
+			model = model.Parent
+		end
+		return model
+	end
+
+	return nil
+end
+
+local function setHighlightTarget(newTarget: Model?)
+	if newTarget ~= currentTargetModel then
+		currentTargetModel = newTarget
+
+		if currentTargetModel and not heldModelServer then
+			highlight.Adornee = currentTargetModel
+			highlight.Enabled = true
+			dprint("Highlight ON:", currentTargetModel.Name, currentTargetModel:GetFullName())
+		else
+			if highlight.Enabled then
+				dprint("Highlight OFF")
+			end
+			highlight.Adornee = nil
+			highlight.Enabled = false
+		end
+	end
+end
+
+local function clearHeld()
+	dprint("clearHeld() called. heldModelServer:", heldModelServer, "heldViewModel:", heldViewModel)
+
+	-- Destroy the viewmodel clone (it's just for display)
+	if heldViewModel then
+		dprint("Destroying viewmodel clone:", heldViewModel.Name)
+		heldViewModel:Destroy()
+	end
+
+	heldModelServer = nil
+	heldViewModel = nil
+	heldModelData = nil
+
+	setHighlightTarget(nil)
+end
+
+-- FIX: Accept model directly from server (it's been moved to ReplicatedStorage)
+local function setupHeldViewModelFromModel(model, modelName)
+	dprint("setupHeldViewModelFromModel START. modelName:", modelName)
+
+	if heldViewModel then
+		dprint("Existing heldViewModel found, destroying:", heldViewModel.Name)
+		heldViewModel:Destroy()
+		heldViewModel = nil
+	end
+
+	if not model or not model:IsA("Model") then
+		dprint("setupHeldViewModelFromModel: invalid model, abort")
+		return
+	end
+
+	if not camera then
+		dprint("setupHeldViewModelFromModel: camera is NIL, retrying in 0.1s")
+		task.wait(0.1)
+		camera = Workspace.CurrentCamera
+		if not camera then
+			dprint("ERROR: Still no camera after wait")
+			return
+		end
+	end
+
+	-- Use the model directly - don't clone, don't reparent yet
+	-- Just configure it for viewmodel use
+	dprint("Setting up model as viewmodel. Current parent:", model.Parent)
+
+	-- Use the model directly - don't clone, don't reparent yet
+	-- Just configure it for viewmodel use
+	dprint("Setting up model as viewmodel. Current parent:", model.Parent)
+
+	local partCount = 0
+	local trailCount = 0
+	local promptCount = 0
+
+	for _, desc in ipairs(model:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			partCount += 1
+			desc.Anchored = true
+			desc.CanCollide = false
+			desc.Massless = true
+			desc.Transparency = 0
+		elseif desc:IsA("Trail") then
+			trailCount += 1
+			desc.Enabled = false
+		elseif desc:IsA("ProximityPrompt") then
+			promptCount += 1
+			desc.Enabled = false -- Don't destroy, just disable
+		end
+	end
+
+	dprint("HeldViewModel setup done. parts:", partCount, "trails:", trailCount, "promptsDisabled:", promptCount)
+
+	-- Store reference but DON'T reparent to camera yet
+	-- We'll position it every frame in updateHeldViewModel
+	heldViewModel = model
+	heldViewModel.Name = "HeldViewModel_" .. modelName
+end
+
+---------------------------------------------------------------------
+-- Highlight logic (center of screen)
+---------------------------------------------------------------------
+
+local function updateHighlight()
+	if not camera or not hrp then
+		return
+	end
+
+	if heldModelServer then
+		-- When holding something, no highlight
+		setHighlightTarget(nil)
+		return
+	end
+
+	local origin = camera.CFrame.Position
+	local direction = camera.CFrame.LookVector * RAY_DISTANCE
+
+	local result = Workspace:Raycast(origin, direction, rayParams)
+
+	local newTarget: Model? = nil
+
+	if result then
+		local hitPart = result.Instance
+		local throwableModel = getThrowableModelFromPart(hitPart)
+
+		if throwableModel then
+			-- Check if model is available (not picked up by someone)
+			if throwableModel:GetAttribute("PickedUp") then
+				dprint("Ray hit picked-up model:", throwableModel.Name)
+				return
+			end
+
+			local rootPart = getRootPartFromModel(throwableModel)
+			if rootPart then
+				local distance = (rootPart.Position - hrp.Position).Magnitude
+				if distance <= MAX_PICKUP_DISTANCE then
+					newTarget = throwableModel
+				end
+			end
+		end
+	end
+
+	setHighlightTarget(newTarget)
+end
+
+---------------------------------------------------------------------
+-- FP view model follow
+---------------------------------------------------------------------
+
+local lastDebugFP = 0
+
+local function updateHeldViewModel()
+	if heldViewModel then
+		-- Check if viewmodel still exists and has a parent
+		if not heldViewModel.Parent then
+			dprint("ERROR: Viewmodel parent is nil! Something destroyed it.")
+			dprint("  heldViewModel:", heldViewModel)
+			dprint("  heldModelServer:", heldModelServer)
+			-- Don't clear state - server still thinks we're holding it
+			return
+		end
+
+		if camera then
+			-- Position it every frame (don't try to reparent, it should already be in camera)
+			local success, err = pcall(function()
+				heldViewModel:PivotTo(camera.CFrame * heldOffsetCFrame)
+			end)
+
+			if not success then
+				dprint("ERROR: Failed to position viewmodel:", err)
+			end
+		end
+	end
+
+	-- occasional debug
+	if tick() - lastDebugFP > 2 then
+		lastDebugFP = tick()
+		if heldModelServer then
+			if heldViewModel then
+				local parentName = "nil"
+				if heldViewModel.Parent then
+					parentName = heldViewModel.Parent.Name or "unknown"
+				end
+				dprint("FP DEBUG: holding", heldModelData and heldModelData.Name or "UNKNOWN", "viewmodel:", heldViewModel.Name, "parent:", parentName)
+			else
+				dprint("FP DEBUG: server thinks we're holding but heldViewModel is NIL")
+			end
+		end
+	end
+end
+
+---------------------------------------------------------------------
+-- Input handling
+---------------------------------------------------------------------
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end
+
+	-- Cooldown check
+	local now = tick()
+	if now - lastActionTime < ACTION_COOLDOWN then
+		return
+	end
+
+	-- Keyboard
+	if input.UserInputType == Enum.UserInputType.Keyboard then
+		if input.KeyCode == Enum.KeyCode.E then
+			if not heldModelServer and currentTargetModel then
+				-- Check if target is still valid and not picked up
+				if not currentTargetModel:IsDescendantOf(THROWABLES_FOLDER) then
+					dprint("Input: E pressed but target no longer valid")
+					setHighlightTarget(nil)
+					return
+				end
+				if currentTargetModel:GetAttribute("PickedUp") then
+					dprint("Input: E pressed but target already picked up")
+					return
+				end
+
+				dprint("Input: E pressed. Requesting pickup of", currentTargetModel.Name)
+				ThrowablePickupRemote:FireServer(currentTargetModel)
+				lastActionTime = now
+			else
+				dprint("Input: E pressed but either already holding or no target")
+			end
+		elseif input.KeyCode == Enum.KeyCode.Q then
+			if heldModelServer then
+				dprint("Input: Q pressed. Requesting DROP")
+				ThrowableDropRemote:FireServer()
+				lastActionTime = now
+			else
+				dprint("Input: Q pressed but not holding anything")
+			end
+		end
+		return
+	end
+
+	-- Mouse (throw)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		if heldModelServer and camera then
+			local dir = camera.CFrame.LookVector
+			dprint("Input: Mouse1 (THROW). dir:", dir)
+			ThrowableThrowRemote:FireServer(dir)
+			lastActionTime = now
+		else
+			dprint("Input: Mouse1 but nothing held or camera nil")
+		end
+	end
+end)
+
+---------------------------------------------------------------------
+-- Server → client events
+---------------------------------------------------------------------
+
+ThrowablePickupRemote.OnClientEvent:Connect(function(action, modelOrNil, modelNameOrNil)
+	dprint("=== OnClientEvent RECEIVED ===")
+	dprint("  action:", action, "type:", typeof(action))
+	dprint("  param2:", modelOrNil, "type:", typeof(modelOrNil))
+	dprint("  param3:", modelNameOrNil, "type:", typeof(modelNameOrNil))
+
+	if action == "PickedUp" then
+		-- Receive the actual model from server (it's in ReplicatedStorage)
+		if modelOrNil and typeof(modelOrNil) == "Instance" and modelOrNil:IsA("Model") then
+			local model = modelOrNil
+			local modelName = modelNameOrNil or model.Name
+
+			heldModelServer = model
+			heldModelData = {Name = modelName}
+
+			dprint("PickedUp: received model:", modelName, "from", model.Parent:GetFullName())
+			setHighlightTarget(nil)
+			setupHeldViewModelFromModel(model, modelName)
+		else
+			dprint("ERROR: PickedUp event but invalid model")
+			dprint("  Expected Instance/Model, got:", typeof(modelOrNil))
+			if modelOrNil then
+				dprint("  Value:", modelOrNil)
+			end
+		end
+	elseif action == "ClearHeld" then
+		dprint("ClearHeld event from server")
+		clearHeld()
+	else
+		dprint("OnClientEvent unknown action:", action)
+	end
+end)
+
+---------------------------------------------------------------------
+-- Per-frame updates
+---------------------------------------------------------------------
+
+RunService.RenderStepped:Connect(function()
+	updateHighlight()
+	updateHeldViewModel()
+end)
+
+dprint("Throwables_Local initialized successfully")
